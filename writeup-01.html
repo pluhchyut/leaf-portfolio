@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Paper-2 — Browser Exploit Research | Achyut Vinoth Kumar</title>
+<title>Paper-2 — CSS + Cache Oracle | Achyut Vinoth Kumar</title>
 <link rel="icon" href="data:,">
 <link href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:ital,wght@0,300;0,400;0,600;1,300;1,400&family=JetBrains+Mono:wght@300;400;500&display=swap" rel="stylesheet">
 <link rel="stylesheet" href="leaf-theme.css">
@@ -34,55 +34,60 @@
     <article class="article-body reveal">
       <div>
         <div class="eyebrow">Case Study 01 • Web Exploitation</div>
-        <h1 class="article-title">Paper-2: browser exploit research under a locked-down bot</h1>
-        <div class="article-meta">Research case / no flag • adapted from the five-case credibility essay</div>
+        <h1 class="article-title">Paper-2: leaking a one-shot secret with CSS selectors and an LRU cache</h1>
+        <div class="article-meta">Flag recovered • based on the <em>paper</em> challenge from corCTF 2025 by @ehhthing, re-hosted and hardened</div>
         <div class="tag-list">
           <span class="tag">Web Exploitation</span>
-          <span class="tag">Research Case</span>
-          <span class="tag">CSP</span>
-          <span class="tag">CSS Oracle</span>
-          <span class="tag">Case Study</span>
+          <span class="tag">XS-Leaks</span>
+          <span class="tag">CSS Injection</span>
+          <span class="tag">Redis LRU</span>
+          <span class="tag">CSP Bypass</span>
         </div>
       </div>
       <div class="panel">
         <h3>Challenge Summary</h3>
         <div class="article-copy">
-          <p>This challenge stopped being a normal web problem almost immediately. The real task was not “find XSS,” but figuring out what a bot browser would still do once CSP, URL allowlists, and one-shot secrets were stacked on top of each other.</p>
+          <p>A bot visits a file you upload. On each run the server mints a fresh 32-hex-character secret, stores it in a <code>SameSite=Strict</code> cookie and in Redis for 60 seconds, and reflects it into a <code>&lt;body secret="…"&gt;</code> attribute on <code>/secret</code>. <code>script-src 'none'</code> blocks all JavaScript, the bot cannot navigate off-origin, and <code>/flag</code> uses <code>GETDEL</code> — so a single wrong guess destroys the only live token. The task is to read a secret you can never see, from a page that cannot run code and cannot phone home.</p>
         </div>
       </div>
       <div class="panel">
         <h3>Why It Was Hard</h3>
         <div class="article-copy">
-          <p>The app exposed the secret in <code>body[secret]</code>, but the flag endpoint used <code>getdel</code>, so every wrong request destroyed the only live token. External navigation was blocked, JavaScript exfiltration was unreliable, and several promising browser primitives turned into dead ends on contact.</p>
-          <p>I kept this case in the portfolio even without a flag because it shows the exact kind of measured debugging and environment modeling that harder web challenges demand.</p>
+          <p>Every obvious exfiltration primitive is gone: no JavaScript, no external navigation, no second guess. Whatever leaks the secret has to stay entirely same-origin, has to work without the bot reporting anything back to me, and has to converge on the exact 32 characters before I spend my one submission.</p>
         </div>
       </div>
       <div class="panel">
         <h3>Approach</h3>
         <div class="article-copy">
           <ul>
-            <li><strong>Read the server, not the challenge copy.</strong> I mapped the request flow directly from the application: uploads lived at <code>/paper/:id</code>, the bot only visited uploaded files, <code>/secret</code> reflected a fresh token into both text and a body attribute, and <code>/flag?secret=...</code> burned the token with <code>getdel</code> on every bad request.</li>
-            <li><strong>Break the problem into browser capabilities.</strong> Instead of aiming straight for a flag steal, I reduced the challenge into smaller questions: can the bot redirect, submit forms, turn DOM attributes into URLs, or trigger requests through prerender, CSS, or XSLT?</li>
-            <li><strong>Test one primitive at a time.</strong> Tiny HTML, XML, and CSS probes revealed the useful split: external CSS would load but not build the same URL path as inline CSS, prerender gave some GET-side effects, and several POST-flavored exfil ideas never landed.</li>
-            <li><strong>Stop trusting ambiguous signals.</strong> Responses like <code>nice try</code> were not enough proof on their own because bot startup failures or mistimed requests could burn the secret too. I tightened every experiment until only one moving part changed at a time.</li>
-            <li><strong>Narrow to the smallest viable oracle.</strong> The best line of work became inline CSS, a minimal payload, and incremental recovery based on browser behavior that repeated cleanly instead of looking clever once.</li>
+            <li><strong>Make CSS the only test I need.</strong> Even with scripts disabled, a CSS attribute selector can test the secret: <code>body[secret*="abc"] #t0 { background-image: url(/paper/&lt;id&gt;) }</code>. If <code>abc</code> is a substring of the secret, the bot fetches that uploaded marker; if not, nothing happens. I inject the stylesheet through frames pointed at <code>/secret</code>, so every request the bot makes stays on the allowed origin — which also sidesteps <code>SameSite=Strict</code>, since the bot itself is the one issuing them.</li>
+            <li><strong>Turn Redis eviction into the read channel.</strong> I can't watch the bot's requests, but I can watch their side effect. Every marker the bot fetches is read from Redis, which marks that key recently-used. The cache runs <code>allkeys-lru</code>, so after I flood it with padding uploads, the markers the bot actually touched survive eviction and the rest are dropped. Survival <em>is</em> the leak.</li>
+            <li><strong>Probe survivors with HEAD.</strong> The app returns HTTP 200 even for a missing file, so a <code>HEAD</code> on each marker distinguishes a real upload (its own content-type) from the missing-file response (<code>text/plain</code>). That one bit, per marker, tells me which substrings matched.</li>
+            <li><strong>Cover the secret with n-grams.</strong> I upload a marker for every hex triplet (16³ = 4096) plus every two-character prefix and suffix, batch them into CSS frames, and let the bot evaluate all of them in one visit.</li>
+            <li><strong>Reassemble with a de Bruijn walk.</strong> Surviving triplets are overlapping 3-grams of the secret — <code>abc</code> can be followed by <code>bcd</code>. I build a graph whose states are two-character windows over the 16-symbol alphabet and search for a single length-32 path from a surviving prefix to a surviving suffix. When more than one path survives, a second "exact" stage uploads one marker per full candidate and repeats the eviction read to collapse it to one.</li>
+            <li><strong>Spend the one shot last.</strong> Because <code>/flag</code> is <code>GETDEL</code>, I only submit once the search returns a single 32-character candidate.</li>
           </ul>
-          <p>The core lesson was to turn a chaotic browser challenge into a shortlist of real, measurable primitives and ignore everything that only looked exciting once.</p>
         </div>
       </div>
       <div class="panel">
-        <h3>Lab Snapshot</h3>
-        <pre class="flow-block">Test 1  External CSS + if(style()) loaded the stylesheet, but never hit /flag
-Test 2  Inline CSS + if(style()) did trigger the right request path
-Test 3  Prerender JS allowed some GET side effects, but browser-side POST exfil stayed dead
-Test 4  attr(secret) + image-set() became the interesting direction
-Conclusion  Treat the bot like a hostile runtime and turn it into a small, repeatable oracle</pre>
+        <h3>Exploit Snapshot</h3>
+        <pre class="flow-block">// one CSS rule per guess — matched triplets make the bot fetch their markers
+body[secret*="abc"] #t0 { background-image: url(/paper/123), url(/paper/124) }
+
+// after flooding Redis (allkeys-lru), read survival with a HEAD probe:
+HEAD /paper/&lt;id&gt;  ->  200 + real content-type  = survived (substring matched)
+                 ->  200 + text/plain         = evicted  (missing-file response)
+
+// surviving triplets are overlapping 3-grams; walk them into one 32-hex path:
+abc -> bcd -> cde ...   de Bruijn search over {0-9a-f}, prefix -> suffix, len 32
+                        (a 2nd exact stage breaks any remaining ties)</pre>
+        <p class="article-copy">Full exploit source: <a href="paper-2-exploit.js">paper-2-exploit.js</a>.</p>
       </div>
       <div class="panel">
         <h3>Outcome</h3>
         <div class="article-copy">
-          <p>Research case only. No flag was recovered here, but the investigation produced a reliable map of which browser primitives were real, which ones were fake wins, and how close the oracle path actually came to a usable exploit.</p>
-          <p>It remains one of the strongest examples in the portfolio of how I cut weak ideas quickly and keep reducing a hostile environment until the remaining questions are precise.</p>
+          <p>Flag recovered. On a fresh remote instance the triplet-and-affix stage narrowed the secret to a single 32-hex candidate (<code>eb26…4e67</code>), which I submitted once to <code>/flag</code> to pull the flag. No second guess was needed, so the <code>GETDEL</code> token survived to the one request that mattered.</p>
+          <p>The whole solve runs on two primitives most people treat as harmless: a CSS attribute selector and a cache eviction policy. Chained, they turn "no JavaScript, no navigation, one guess" into a clean character-by-character read.</p>
         </div>
       </div>
       <div class="article-nav">
@@ -95,17 +100,16 @@ Conclusion  Treat the bot like a hostile runtime and turn it into a small, repea
         <h2>Case Study</h2>
         <ul class="mini-list">
           <li><span>Index</span><strong>01 / 05</strong></li>
-          <li><span>Track</span><strong>Web</strong></li>
-          <li><span>Status</span><strong>Research case</strong></li>
-          <li><span>Result</span><strong>No flag</strong></li>
+          <li><span>Track</span><strong>Web / XS-Leak</strong></li>
+          <li><span>Status</span><strong>Solved</strong></li>
+          <li><span>Result</span><strong>Flag recovered</strong></li>
         </ul>
       </div>
       <div class="article-sidebar">
-        <h2>Context</h2>
-        <p>This case comes from the full five-writeup credibility essay and stays in the archive because the process matters as much as the final result.</p>
+        <h2>Credit</h2>
+        <p>Based on the <em>paper</em> challenge written by @ehhthing for corCTF 2025, re-hosted and hardened as <em>paper-2</em>. The exploit and this writeup are my own.</p>
         <div class="toc-list">
-          <a href="ctf_credibility_piece.html#paper">Read the full essay section</a>
-          <a href="ctf_credibility_piece.html">Open the full five-case post</a>
+          <a href="paper-2-exploit.js">View the exploit source</a>
         </div>
       </div>
     </aside>
@@ -113,8 +117,8 @@ Conclusion  Treat the bot like a hostile runtime and turn it into a small, repea
   <section class="signal-section" id="signal">
     <div class="signal-panel reveal">
       <div class="signal-pre">Archive Note</div>
-      <h2>This case is here because difficult research still shows credibility.</h2>
-      <p>Even without a flag, the writeup documents a strong investigative workflow: model the environment, isolate the primitives, and only trust behavior that repeats.</p>
+      <h2>Two "harmless" primitives, chained into a full read.</h2>
+      <p>A CSS attribute selector tests the secret; an LRU cache reports which tests matched. Neither leaks anything alone — together they recover all 32 characters without a line of JavaScript.</p>
     </div>
   </section>
 </main>
